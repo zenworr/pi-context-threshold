@@ -1,7 +1,7 @@
 {
   "name": "pi-context-threshold",
-  "version": "0.1.0",
-  "description": "Trigger Pi context compaction at fixed hard and idle thresholds",
+  "version": "0.2.0",
+  "description": "Trigger Pi context compaction at context-window thresholds",
   "type": "module",
   "private": true,
   "license": "MIT",
