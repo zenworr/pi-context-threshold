@@ -1,6 +1,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
+	calculateContextTokens,
 	estimateTokens,
 	getAgentDir,
 	type ExtensionAPI,
@@ -114,10 +115,10 @@ export function installContextThreshold(
 		return tokens;
 	};
 
-	const requestEmergencyAbort = (ctx: ExtensionContext, additionalTokens = 0) => {
+	const requestEmergencyAbort = (ctx: ExtensionContext, responseTokens?: number) => {
 		if (compacting || emergencyPending) return false;
 		const state = contextState(ctx);
-		if (state.tokens + additionalTokens < state.thresholds.emergency) return false;
+		if ((responseTokens ?? state.tokens) + pendingToolTokens() < state.thresholds.emergency) return false;
 
 		emergencyPending = true;
 		clearIdleTimer();
@@ -223,28 +224,36 @@ export function installContextThreshold(
 	pi.on("message_end", (event, ctx) => {
 		if (event.message.role === "toolResult") {
 			pendingToolResultTokens.delete(event.message.toolCallId);
-		}
-		if (event.message.role === "assistant" || event.message.role === "toolResult") {
-			requestEmergencyAbort(ctx, pendingToolTokens());
+			requestEmergencyAbort(ctx);
+		} else if (event.message.role === "assistant") {
+			// Pi 1.10 persists the response after message_end. Its previous usage can be high or low.
+			const { stopReason, usage } = event.message;
+			if (!usage || stopReason === "aborted" || stopReason === "error") return;
+			const tokens = calculateContextTokens(usage);
+			if (Number.isFinite(tokens) && tokens > 0) requestEmergencyAbort(ctx, tokens);
 		}
 	});
 
 	pi.on("tool_result", (event, ctx) => {
+		// Nested results (e.g. Code Mode) go to their caller, not the transcript.
+		if ("parentToolCallId" in event && event.parentToolCallId !== undefined) return;
 		const estimate = estimateTokens({
 			role: "toolResult",
 			toolCallId: event.toolCallId,
 			toolName: event.toolName,
 			content: event.content,
-			details: event.details,
+			details: undefined,
 			usage: event.usage,
 			isError: event.isError,
 			timestamp: now(),
 		});
 		pendingToolResultTokens.set(event.toolCallId, estimate);
-		requestEmergencyAbort(ctx, pendingToolTokens());
+		requestEmergencyAbort(ctx);
 	});
 
-	pi.on("tool_call", () => {
+	pi.on("tool_call", (_event, ctx) => {
+		// Now the finalized assistant message is persisted, even if usage was missing.
+		requestEmergencyAbort(ctx);
 		if (!emergencyPending) return;
 		return {
 			block: true,

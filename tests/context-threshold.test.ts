@@ -145,7 +145,9 @@ function createHarness(initialTokens: number | null = 0, initialContextWindow = 
 	};
 }
 
-const assistantMessageEnd = { message: { role: "assistant" } };
+const assistantMessageEnd = (totalTokens: number, stopReason = "toolUse") => ({
+	message: { role: "assistant", stopReason, usage: { totalTokens, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+});
 const toolResultMessageEnd = (toolCallId = "tool-1") => ({
 	message: { role: "toolResult", toolCallId },
 });
@@ -316,7 +318,7 @@ test("restarts the idle window while Pi is active or has pending messages", () =
 test("aborts after an assistant response reaches the emergency threshold", () => {
 	const harness = createHarness(900_000);
 	harness.emit("agent_start");
-	harness.emit("message_end", assistantMessageEnd);
+	harness.emit("message_end", assistantMessageEnd(900_000));
 	assert.equal(harness.abortCalls, 1);
 	assert.equal(harness.compactCalls, 0);
 
@@ -329,6 +331,43 @@ test("aborts after an assistant response reaches the emergency threshold", () =>
 
 	harness.emit("agent_settled");
 	assert.equal(harness.compactCalls, 1);
+});
+
+test("uses the current assistant response before either parallel tool runs", () => {
+	for (const [prior, actual, block] of [[249_473, 250_500, true], [250_173, 220_000, false]] as const) {
+		const harness = createHarness(prior, 272_000);
+		harness.emit("agent_start");
+		// Pi 1.10 emits message_end before persisting this response.
+		harness.emit("message_end", assistantMessageEnd(actual));
+		harness.setTokens(actual);
+		for (const toolCallId of ["a", "b"]) {
+			assert.equal(Boolean(harness.emit("tool_call", { toolCallId })), block);
+		}
+		assert.equal(harness.abortCalls, block ? 1 : 0);
+	}
+});
+
+test("preflights persisted context when the response has no usable usage", () => {
+	for (const response of [assistantMessageEnd(0), assistantMessageEnd(250_500, "aborted"), assistantMessageEnd(250_500, "error")]) {
+		const harness = createHarness(249_473, 272_000);
+		harness.emit("agent_start");
+		harness.emit("message_end", response);
+		assert.equal(harness.abortCalls, 0);
+		harness.setTokens(250_500);
+		assert.ok(harness.emit("tool_call"));
+		assert.equal(harness.abortCalls, 1);
+	}
+});
+
+test("counts only outer results, including unfinished parallel siblings", () => {
+	const harness = createHarness(249_000, 272_000);
+	harness.emit("agent_start");
+	harness.emit("tool_result", { ...toolResult("x".repeat(8_000), "a/1"), parentToolCallId: "a" });
+	assert.equal(harness.abortCalls, 0);
+	harness.emit("tool_result", { ...toolResult("x".repeat(2_400), "a"), toolName: "codemode" });
+	assert.equal(harness.abortCalls, 0);
+	harness.emit("tool_result", toolResult("y".repeat(2_400), "b"));
+	assert.equal(harness.abortCalls, 1);
 });
 
 test("aborts between sequential tool results", () => {
@@ -354,7 +393,7 @@ test("includes unfinished parallel tool results in the emergency estimate", () =
 test("does not abort below the emergency threshold", () => {
 	const harness = createHarness(899_999);
 	harness.emit("agent_start");
-	harness.emit("message_end", assistantMessageEnd);
+	harness.emit("message_end", assistantMessageEnd(899_999));
 	assert.equal(harness.abortCalls, 0);
 	assert.equal(harness.emit("tool_call", {}), undefined);
 });
